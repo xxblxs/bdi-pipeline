@@ -3,10 +3,18 @@ name: Daily BDI fetch & sync
 on:
   schedule:
     - cron: '0 15 * * *'        # 北京时间每天 23:00 (UTC+8)
-  workflow_dispatch: {}          # 支持在 Actions 页手动触发
+  workflow_dispatch:
+    inputs:
+      parse_only:
+        description: '仅解析 runner 缓存的附件（中断恢复）'
+        type: boolean
+        default: false
 
 permissions:
   contents: write                # 允许把更新后的 CSV/JSON 提交回仓库
+
+env:
+  PYTHONUNBUFFERED: '1'
 
 concurrency:
   group: daily-bdi
@@ -65,7 +73,7 @@ jobs:
 
           git checkout --force -B "$branch" "refs/remotes/origin/${branch}"
           git reset --hard "$GITHUB_SHA" || git reset --hard "refs/remotes/origin/${branch}"
-          git clean -ffdx
+          git clean -ffdx -e output/attachments/
 
       - name: Set up venv & install deps
         run: |
@@ -74,23 +82,35 @@ jobs:
           .venv/bin/pip install -r requirements.txt
 
       - name: Run regression tests
+        id: tests
         run: .venv/bin/python -m unittest discover -s tests -v
+
+      - name: Sync saved data before fetching
+        env:
+          SYNC_URL: ${{ secrets.SYNC_URL }}
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: .venv/bin/python sync_bdi.py --last 30
 
       - name: Fetch & parse BRS emails
         id: fetch
         timeout-minutes: 35
         env:
           IMAP_PWD: ${{ secrets.IMAP_PWD }}
-        run: timeout --signal=TERM --kill-after=30s 30m .venv/bin/python run_bdi.py --days 7
+          PARSE_ONLY: ${{ inputs.parse_only }}
+        run: |
+          args=(--days 7)
+          if [ "$PARSE_ONLY" = "true" ]; then args+=(--parse-only); fi
+          timeout --signal=TERM --kill-after=30s 30m .venv/bin/python run_bdi.py "${args[@]}"
 
       - name: Sync JSON to navgreen API
+        if: ${{ !cancelled() && steps.tests.outcome == 'success' }}
         env:
           SYNC_URL: ${{ secrets.SYNC_URL }}   # 可不设，未设则用代码默认地址
           SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
-        run: .venv/bin/python sync_bdi.py --last 7
+        run: .venv/bin/python sync_bdi.py --last 30
 
       - name: Commit updated data
-        if: ${{ !cancelled() && steps.fetch.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.tests.outcome == 'success' }}
         run: |
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"

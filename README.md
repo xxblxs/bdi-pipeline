@@ -140,3 +140,12 @@ FAST_BALTIC_INDICES=0 python run_bdi.py --days 7
 - **`imaplib.IMAP4.error: Login failed`** → 应用专用密码错或被禁用
 - **某些字段没解析出来** → Baltic Exchange 改了 PDF 模板，给 Claude 发新样本即可
 - **Actions 里 IMAP 登录失败/超时** → runner 不在国内或被风控，确认用的是国内 self-hosted runner
+
+## 中断恢复与凭据到期
+
+- Actions 会保留 runner 的 `output/attachments/`，相同附件内容不会重复保存。邮箱连接/读取有 60 秒超时，日志实时输出。
+- 每次任务先同步最近 30 个已保存日期，再采集并同步新数据，采集失败时仍尝试同步及保存已生成的数据。接口按日期 upsert。
+- 手动运行 workflow 时可勾选 `parse_only`，直接解析缓存报告，跳过邮箱连接。也可本地执行 `python run_bdi.py --date 2026-12-07 --parse-only`。
+- `SYNC_TOKEN` 距到期不足 7 天时，Actions 日志会产生 warning。此提示只读取到期时间，服务端仍负责验证签名和权限。
+- 更新凭据：在仓库 Actions Secrets 中更新 `SYNC_TOKEN` 后重新运行任务。当前没有自动登录/续期配置，短期登录 Token 仍须在到期前更换；长期运行应由后端提供服务凭据或自动登录方案。
+- 没有可解析报告或有日期解析失败时，采集步骤返回失败，避免把未产出数据报告为成功。

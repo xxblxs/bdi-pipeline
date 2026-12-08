@@ -15,6 +15,8 @@ sync_bdi.py — 把解析好的 BDI JSON 同步到 navgreen API
 接口地址可用环境变量 SYNC_URL 覆盖。HTTP 和业务 code 均成功才算同步成功。
 """
 import argparse
+import base64
+from datetime import datetime, timezone
 import json
 import os
 import re
@@ -31,6 +33,19 @@ SYNC_URL = os.getenv("SYNC_URL") or \
 SYNC_TOKEN = (os.getenv("SYNC_TOKEN") or "").strip()
 
 JSON_RE = re.compile(r"^bdi_(\d{4}-\d{2}-\d{2})\.json$")
+
+
+def warn_token_expiry():
+    """Read the JWT expiry as an advisory; the API still validates the token."""
+    try:
+        encoded = SYNC_TOKEN.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+        expiry = datetime.fromtimestamp(float(claims["exp"]), timezone.utc)
+    except (IndexError, KeyError, ValueError, TypeError, OverflowError, OSError):
+        return
+    remaining = (expiry - datetime.now(timezone.utc)).total_seconds()
+    if remaining < 7 * 86400:
+        print(f"::warning::SYNC_TOKEN 到期时间 {expiry.isoformat()}；请在到期前更新凭据。")
 
 
 def list_json_files():
@@ -96,6 +111,7 @@ def main():
     if not SYNC_TOKEN:
         print("[sync] 缺少 SYNC_TOKEN，请在环境变量或 GitHub Actions Secrets 中配置有效 token")
         sys.exit(1)
+    warn_token_expiry()
 
     files = list_json_files()
     if not files:

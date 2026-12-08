@@ -1,4 +1,6 @@
 import contextlib
+import base64
+from datetime import datetime, timezone, timedelta
 import io
 import json
 from pathlib import Path
@@ -38,6 +40,19 @@ class SyncBdiTests(unittest.TestCase):
         self.assertEqual(kwargs["json"], self.payload)
         self.assertFalse(kwargs["allow_redirects"])
         self.assertNotIn(self.token, self.output.getvalue())
+
+    def test_expiry_warning_does_not_expose_token(self):
+        expiry = datetime.now(timezone.utc) + timedelta(days=2)
+        encoded = base64.urlsafe_b64encode(json.dumps({'exp': expiry.timestamp()}).encode()).decode().rstrip('=')
+        token = f'NAVGREEN_header.{encoded}.signature'
+        with patch.object(sync_bdi, 'SYNC_TOKEN', token):
+            sync_bdi.warn_token_expiry()
+        self.assertIn('::warning::SYNC_TOKEN', self.output.getvalue())
+        self.assertNotIn(token, self.output.getvalue())
+
+    def test_opaque_token_remains_usable_without_expiry_claim(self):
+        sync_bdi.warn_token_expiry()
+        self.assertEqual(self.output.getvalue(), '')
 
     def test_http_200_auth_and_permission_errors_fail(self):
         for code in (4002, 4003, 4007):

@@ -97,7 +97,7 @@ def login():
         ctx = ssl.create_default_context(cafile=certifi.where())
     except ImportError:
         ctx = ssl.create_default_context()
-    M = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT, ssl_context=ctx)
+    M = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT, ssl_context=ctx, timeout=60)
     M.login(IMAP_USER, IMAP_PWD)
     M.select("INBOX", readonly=True)
     return M
@@ -150,17 +150,20 @@ def download_attachments(M, mid, dest_dir: Path):
         fname = decode_str(fname)
         if not (fname.lower().endswith(".pdf") or fname.lower().endswith(".zip")):
             continue
-        target = dest_dir / fname
-        i = 1
-        while target.exists():
-            stem, ext = Path(fname).stem, Path(fname).suffix
-            target = dest_dir / f"{stem}__{i}{ext}"
-            i += 1
+        fname = Path(fname).name
         payload = part.get_payload(decode=True)
         if not payload:
             continue
-        with open(target, "wb") as f:
-            f.write(payload)
+        target = dest_dir / fname
+        i = 1
+        while target.exists():
+            if target.read_bytes() == payload:
+                break
+            stem, ext = Path(fname).stem, Path(fname).suffix
+            target = dest_dir / f"{stem}__{i}{ext}"
+            i += 1
+        else:
+            target.write_bytes(payload)
         saved.append(target)
     return saved
 
@@ -240,6 +243,8 @@ def main():
     ap.add_argument("--start", type=str, default=None, help="区间起始 YYYY-MM-DD")
     ap.add_argument("--end",   type=str, default=None, help="区间结束 YYYY-MM-DD")
     ap.add_argument("--force", action="store_true",   help="（已废弃：现在总是按 date upsert）")
+    ap.add_argument("--parse-only", action="store_true",
+                    help="只解析已下载的附件，不连接邮箱（用于中断后恢复）")
     ap.add_argument("--no-fast-indices", action="store_true",
                     help="不使用东方财富/StockQ 快源覆盖 BDI/BCI/BPI/BSI/BHSI")
     args = ap.parse_args()
@@ -270,20 +275,27 @@ def main():
     # 把搜索窗口往后扩 5 天，方便给最后一天的 BDI/BPI/... 找到「下一日 BRS Daily」
     fetch_end = end + timedelta(days=5)
     print(f"[1/3] 连接邮箱并按天分组 BRS 邮件（{start:%Y-%m-%d} → {fetch_end:%Y-%m-%d}） …")
-    M = login()
-    by_day = fetch_brs_mails_by_day(M, start, fetch_end)
-    print(f"      命中 {sum(len(v) for v in by_day.values())} 封邮件，跨 {len(by_day)} 个日期")
-
-    print(f"\n[2/3] 下载附件 …")
-    for day in sorted(by_day):
-        mails = by_day[day]
-        day_attach = ATTACH_DIR / day
-        day_attach.mkdir(exist_ok=True)
-        print(f"  ── {day}（{len(mails)} 封）──")
-        for mid, fr, subj in mails:
-            saved = download_attachments(M, mid, day_attach)
-            print(f"    [{mid.decode()}] {fr}  |  {subj}  ({len(saved)} attach)")
-    M.logout()
+    if not args.parse_only:
+        M = login()
+        try:
+            by_day = fetch_brs_mails_by_day(M, start, fetch_end)
+            print(f"      命中 {sum(len(v) for v in by_day.values())} 封邮件，跨 {len(by_day)} 个日期")
+            print(f"\n[2/3] 下载附件 …")
+            for day in sorted(by_day):
+                mails = by_day[day]
+                day_attach = ATTACH_DIR / day
+                day_attach.mkdir(exist_ok=True)
+                print(f"  ── {day}（{len(mails)} 封）──")
+                for mid, fr, subj in mails:
+                    saved = download_attachments(M, mid, day_attach)
+                    print(f"    [{mid.decode()}] {fr}  |  {subj}  ({len(saved)} attach)")
+        finally:
+            try:
+                M.logout()
+            except (OSError, imaplib.IMAP4.error):
+                pass
+    else:
+        print("      恢复模式：使用已下载附件，跳过邮箱连接和下载")
 
     # 建索引：每一天文件夹里有没有 dedicated Capesize Index / BRS Daily Report
     def find_one(folder: Path, pattern: str):
@@ -314,8 +326,11 @@ def main():
     all_trading_days = sorted(capesize_by_day.keys())  # 所有已下载到 Capesize PDF 的日子
 
     print(f"\n[3/3] 解析 {len(target_dates)} 个交易日并写入 …")
+    if not target_dates:
+        raise SystemExit("请求区间内没有可解析的 Capesize 报告，未生成新数据")
     added_dates = []
     replaced_dates = []
+    failed_dates = []
     for date_str in target_dates:
         day_folder = ATTACH_DIR / date_str
         # 找下一个 BRS Daily（一般来说次个交易日的 Issue 才包含本日 close）
@@ -345,6 +360,7 @@ def main():
             )
         except Exception as e:
             print(f"  [ERR] {date_str} 解析失败: {e}")
+            failed_dates.append(date_str)
             continue
 
         # parsed["date"] 来自 Capesize Index PDF，应等于 date_str
@@ -386,6 +402,8 @@ def main():
     for d in replaced_dates:
         print(f"        ~ {d}  (CSV 行已更新)")
     print(f"\n      CSV: {CSV_PATH}")
+    if failed_dates:
+        raise SystemExit(f"解析失败日期: {', '.join(failed_dates)}")
 
 
 if __name__ == "__main__":
