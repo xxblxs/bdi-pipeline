@@ -9,6 +9,14 @@ on:
         description: '仅解析 runner 缓存的附件（中断恢复）'
         type: boolean
         default: false
+      check_login:
+        description: '只验证 Navgreen 账号登录，跳过采集、同步和提交'
+        type: boolean
+        default: false
+      verify_sync_date:
+        description: '验证写权限时，填入线上最新记录日期 YYYY-MM-DD，仅原样回写该记录。仅登录选项优先。'
+        type: string
+        default: ''
 
 permissions:
   contents: write                # 允许把更新后的 CSV/JSON 提交回仓库
@@ -21,7 +29,40 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify:
+    if: ${{ inputs.check_login == true || inputs.verify_sync_date != '' }}
+    runs-on: self-hosted
+    permissions:
+      contents: read
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: navgreen-check
+          persist-credentials: false
+      - name: Prepare isolated verification environment
+        working-directory: navgreen-check
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install requests
+          .venv/bin/python -m unittest discover -s tests -p 'test_sync*.py' -v
+      - name: Verify Navgreen account
+        working-directory: navgreen-check
+        env:
+          SYNC_URL: ${{ secrets.SYNC_URL }}
+          NAVGREEN_USERNAME: ${{ secrets.NAVGREEN_USERNAME }}
+          NAVGREEN_PASSWORD: ${{ secrets.NAVGREEN_PASSWORD }}
+          CHECK_LOGIN: ${{ inputs.check_login }}
+          VERIFY_DATE: ${{ inputs.verify_sync_date }}
+        run: |
+          if [ "$CHECK_LOGIN" = "true" ]; then
+            .venv/bin/python sync_bdi.py --check-login
+          else
+            .venv/bin/python sync_bdi.py --verify-sync="$VERIFY_DATE"
+          fi
+
   run:
+    if: ${{ inputs.check_login != true && inputs.verify_sync_date == '' }}
     runs-on: self-hosted         # 国内自建 runner（IMAP 登录走国内 IP）
     steps:
       - name: Checkout with retry
@@ -85,12 +126,6 @@ jobs:
         id: tests
         run: .venv/bin/python -m unittest discover -s tests -v
 
-      - name: Sync saved data before fetching
-        env:
-          SYNC_URL: ${{ secrets.SYNC_URL }}
-          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
-        run: .venv/bin/python sync_bdi.py --last 30
-
       - name: Fetch & parse BRS emails
         id: fetch
         timeout-minutes: 35
@@ -103,10 +138,13 @@ jobs:
           timeout --signal=TERM --kill-after=30s 30m .venv/bin/python run_bdi.py "${args[@]}"
 
       - name: Sync JSON to navgreen API
+        # A failed fetch may still have produced data. Sync saved dates in the same batch.
         if: ${{ !cancelled() && steps.tests.outcome == 'success' }}
         env:
           SYNC_URL: ${{ secrets.SYNC_URL }}   # 可不设，未设则用代码默认地址
           SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+          NAVGREEN_USERNAME: ${{ secrets.NAVGREEN_USERNAME }}
+          NAVGREEN_PASSWORD: ${{ secrets.NAVGREEN_PASSWORD }}
         run: .venv/bin/python sync_bdi.py --last 30
 
       - name: Commit updated data

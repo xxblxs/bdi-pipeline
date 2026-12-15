@@ -80,19 +80,37 @@ bdi_pipeline/
 解析出的 JSON 可原样推送到数据接口（请求体字段与 `bdi_<date>.json` 一一对应）：
 
 ```bash
+python sync_bdi.py --check-login            # 仅验证专用账号登录，不写入数据
 python sync_bdi.py --date 2026-05-20      # 同步指定日期
 python sync_bdi.py --last 3               # 同步最近 3 个「完整」JSON（默认）
 python sync_bdi.py --all                  # 同步全部
 python sync_bdi.py --last 5 --allow-incomplete   # 连未完成（BDI 为空）的也推
 ```
 
-默认只推送 `BDI` 已到齐的「完整」记录 —— 最近一交易日的干散指数要等次日 BRS Daily
-才齐，当天会被跳过，次日重跑自动补推。接口按 `date` upsert，重复推送幂等、安全。
-接口地址可用环境变量 `SYNC_URL` 覆盖。同步需要通过环境变量 `SYNC_TOKEN` 提供有同步权限的有效
-token（包含接口要求的完整前缀），请求会将其放入 `token` 头。不要将凭据写入代码、JSON 或 Git。
-`SYNC_TOKEN` 缺失、接口返回非 2xx、响应不是有效 JSON，或业务 `code` 不为 `200` 时，
-脚本以非零状态退出，Actions 会显示失败。`HTTP 200` 中的 `code:4002` 代表鉴权失败，
-需要更新凭据后重跑；过期 token 不会自动续期。
+默认只推送 `BDI` 非空的记录。当天指数未齐时会跳过，后续采集补齐后再同步。
+接口按 `date` 更新或新增记录。HTTP 2xx 且 JSON 业务码为数字 `200` 才算成功。
+
+### 配置 Navgreen 自动登录
+
+1. 准备可登录正式环境、获准写入波罗的海指数的专用账号。只授予同步所需权限。
+2. 在 [Actions Secrets](https://github.com/xxblxs/bdi-pipeline/settings/secrets/actions)
+   创建 `NAVGREEN_USERNAME`（登录手机号）和 `NAVGREEN_PASSWORD`（密码）。
+   本地执行时用同名环境变量。不要将密码或 Token 写入代码、命令行参数、JSON 或日志。
+3. 在 Actions 的 **Daily BDI fetch & sync** 页面选择 **Run workflow**，勾选
+   `check_login`。此模式仅验证登录及返回的 Token 格式，跳过采集、数据同步和提交。
+4. 如需单独验证写权限，取消勾选 `check_login`，在 `verify_sync_date` 输入线上最新
+   交易日（YYYY-MM-DD）。该模式会登录并**原样回写线上最新一条记录**，日期不符则停止。
+   两种检查都不会使用旧 Token，也不会跑邮箱采集或提交文件。确认成功后可以移除旧的 `SYNC_TOKEN`。
+
+脚本在每批首次同步前通过 HTTPS 向 `https://miniapi.navgreen.cn/api/auth/login`
+提交账号和密码，把返回的 `data.token` 原样放入同步请求的 `token` 头。
+Token 仅在当前进程中复用，不写回仓库或 Secrets。同步过程中若收到 HTTP 401 或
+登录失效业务码 4007、4002，整批最多重新登录一次，并重试原日期。
+权限不足、重复鉴权失败或登录失败会停止该批次并使任务失败。
+
+账号模式仅支持默认正式同步地址。两项账号配置都为空时才使用旧版 `SYNC_TOKEN`
+（含完整前缀），此时可用 `SYNC_URL` 覆盖同步地址。只设置一项账号配置或登录失败时，
+不会切换到旧 Token。手动 Token 模式无法自动续期。
 
 ### BDI/BCI/BPI/BSI/BHSI 快源
 
@@ -120,8 +138,8 @@ FAST_BALTIC_INDICES=0 python run_bdi.py --days 7
 1. 推送到私有 GitHub 仓库（IMAP 密码已在 git 历史中，务必用 **private**）。
 2. 配置 Secrets（仓库 Settings → Secrets and variables → Actions）：
    - `IMAP_PWD` — 阿里云三方客户端专用密码（必需）
-   - `SYNC_URL` — 同步接口地址（可选，不设则用代码默认值）
-   - `SYNC_TOKEN` — 后端授权用于指数同步的有效 token（必需，过期后需更新）
+   - `NAVGREEN_USERNAME`、`NAVGREEN_PASSWORD` — 专用账号及密码，推荐使用
+   - `SYNC_TOKEN`、`SYNC_URL` — 仅使用手动 Token 模式时需要配置 Token，地址可选
 3. **接入自建 runner**：阿里云邮箱对境外 IP 的 IMAP 登录会风控，GitHub 托管 runner
    多在境外，故必须用国内常开机器做 self-hosted runner。
    在该机器上：仓库 Settings → Actions → Runners → New self-hosted runner，
@@ -144,8 +162,8 @@ FAST_BALTIC_INDICES=0 python run_bdi.py --days 7
 ## 中断恢复与凭据到期
 
 - Actions 会保留 runner 的 `output/attachments/`，相同附件内容不会重复保存。邮箱连接/读取有 60 秒超时，日志实时输出。
-- 每次任务先同步最近 30 个已保存日期，再采集并同步新数据，采集失败时仍尝试同步及保存已生成的数据。接口按日期 upsert。
+- 每次任务先采集，再统一同步最近 30 个已保存日期。采集步骤失败时仍会尝试同步并提交已生成的数据。同步失败时仍会尝试提交。任务被取消或执行机失联时，后续步骤可能无法执行。
 - 手动运行 workflow 时可勾选 `parse_only`，直接解析缓存报告，跳过邮箱连接。也可本地执行 `python run_bdi.py --date 2026-12-07 --parse-only`。
 - `SYNC_TOKEN` 距到期不足 7 天时，Actions 日志会产生 warning。此提示只读取到期时间，服务端仍负责验证签名和权限。
-- 更新凭据：在仓库 Actions Secrets 中更新 `SYNC_TOKEN` 后重新运行任务。当前没有自动登录/续期配置，短期登录 Token 仍须在到期前更换；长期运行应由后端提供服务凭据或自动登录方案。
+- 自动登录失败时检查专用账号状态和两项 Secrets。提示同步权限不足时核对后端授权。修复后可先运行 `check_login`，再正常运行补推。
 - 没有可解析报告或有日期解析失败时，采集步骤返回失败，避免把未产出数据报告为成功。

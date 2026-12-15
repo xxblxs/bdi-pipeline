@@ -3,6 +3,7 @@ import base64
 from datetime import datetime, timezone, timedelta
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -15,6 +16,9 @@ import sync_bdi
 
 class SyncBdiTests(unittest.TestCase):
     def setUp(self):
+        credentials = patch.dict(os.environ, NAVGREEN_USERNAME="", NAVGREEN_PASSWORD="")
+        credentials.start()
+        self.addCleanup(credentials.stop)
         self.token = "NAVGREEN_test-only-token"
         token_patch = patch.object(sync_bdi, "SYNC_TOKEN", self.token)
         token_patch.start()

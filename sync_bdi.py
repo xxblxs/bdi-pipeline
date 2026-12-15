@@ -2,11 +2,12 @@
 """
 sync_bdi.py — 把解析好的 BDI JSON 同步到 navgreen API
 
-接口（通过 SYNC_TOKEN 环境变量提供 token 请求头）：
+接口（用专用账号登录获取 token，兼容旧的 SYNC_TOKEN 配置）：
     POST https://miniapi.navgreen.cn/api/data/baltic_exchange_index/sync
 请求体即 output/json/bdi_<date>.json 的原样内容（字段逐一对应，无需映射）。
 
 用法：
+    python sync_bdi.py --check-login               # 只验证账号登录，不推送数据
     python sync_bdi.py --date 2026-05-20            # 同步指定日期
     python sync_bdi.py --last 3                     # 同步最近 3 个「完整」JSON（默认）
     python sync_bdi.py --all                        # 同步全部 JSON
@@ -27,9 +28,9 @@ import requests
 
 HERE     = Path(__file__).resolve().parent
 JSON_DIR = HERE / "output" / "json"
-# 用 `or` 兜底：GitHub Actions 把未设置的 secret 展开成空串，空串需回退到默认值
-SYNC_URL = os.getenv("SYNC_URL") or \
-    "https://miniapi.navgreen.cn/api/data/baltic_exchange_index/sync"
+LOGIN_URL = "https://miniapi.navgreen.cn/api/auth/login"
+DEFAULT_SYNC_URL = "https://miniapi.navgreen.cn/api/data/baltic_exchange_index/sync"
+SYNC_URL = os.getenv("SYNC_URL") or DEFAULT_SYNC_URL
 SYNC_TOKEN = (os.getenv("SYNC_TOKEN") or "").strip()
 
 JSON_RE = re.compile(r"^bdi_(\d{4}-\d{2}-\d{2})\.json$")
@@ -65,37 +66,120 @@ def is_complete(payload: dict) -> bool:
     return payload.get("BDI") not in (None, "")
 
 
-def post_one(date_str: str, payload: dict) -> bool:
-    if not SYNC_TOKEN:
-        print(f"  [ERR]  {date_str}  缺少 SYNC_TOKEN，请配置有同步权限的有效 token")
-        return False
+class AuthError(Exception):
+    """Safe to log. Never include credentials, raw server messages or request details."""
+
+
+def _post(url, payload, token=None):
+    headers = {"accept": "application/json", "Content-Type": "application/json"}
+    if token:
+        headers["token"] = token
+    resp = requests.post(url, headers=headers, json=payload, timeout=30, allow_redirects=False)
     try:
-        resp = requests.post(
-            SYNC_URL,
-            headers={"accept": "application/json",
-                     "Content-Type": "application/json",
-                     "token": SYNC_TOKEN},
-            json=payload,
-            timeout=30,
-            allow_redirects=False,
-        )
-    except requests.RequestException as e:
-        print(f"  [ERR]  {date_str}  请求异常: {type(e).__name__}")
+        data = resp.json()
+    except ValueError:
+        data = None
+    return resp.status_code, data if isinstance(data, dict) else {}
+
+
+def _status(status, body):
+    code = body.get("code")
+    # Never print arbitrary fields from a response, including an echoed token.
+    return f"HTTP {status}  code={code if type(code) is int else 'invalid'}"
+
+
+class SyncClient:
+    """One in-memory login per batch, with one renewal if a session is invalidated."""
+
+    def __init__(self, require_login=False):
+        self.username = os.getenv("NAVGREEN_USERNAME", "").strip()
+        self.password = os.getenv("NAVGREEN_PASSWORD", "")
+        self.renewed = False
+        if self.username or self.password or require_login:
+            if not (self.username and self.password):
+                raise AuthError("请同时配置 NAVGREEN_USERNAME 和 NAVGREEN_PASSWORD")
+            if SYNC_URL != DEFAULT_SYNC_URL:
+                raise AuthError("自动登录仅支持 Navgreen 正式同步接口，请检查 SYNC_URL")
+            self.token = self._login()
+        elif SYNC_TOKEN:
+            self.token = SYNC_TOKEN
+            warn_token_expiry()
+        else:
+            raise AuthError("请配置 Navgreen 专用账号或 SYNC_TOKEN")
+
+    def _login(self):
+        try:
+            status, body = _post(LOGIN_URL, {"username": self.username, "password": self.password})
+        except requests.RequestException as e:
+            raise AuthError(f"Navgreen 登录请求失败，{type(e).__name__}") from None
+        if not 200 <= status < 300 or body.get("code") != 200:
+            raise AuthError(f"Navgreen 登录失败，{_status(status, body)}，请检查登录配置")
+        data = body.get("data")
+        token = data.get("token") if isinstance(data, dict) else None
+        if not isinstance(token, str) or not re.fullmatch(r"[!-~]+", token):
+            raise AuthError("Navgreen 登录响应缺少有效的 data.token")
+        return token
+
+    def post_one(self, date_str, payload):
+        while True:
+            try:
+                status, body = _post(SYNC_URL, payload, self.token)
+            except requests.RequestException as e:
+                print(f"  [ERR]  {date_str}  请求异常: {type(e).__name__}")
+                return False
+            code = body.get("code")
+            detail = _status(status, body)
+            if 200 <= status < 300 and code == 200:
+                print(f"  [OK ] {date_str}  {detail}")
+                return True
+
+            # Navgreen also uses 4002 for permission errors. Do not switch identities.
+            message = str(body.get("msg") or body.get("message") or body.get("detail") or "")
+            denied = re.search(r"权限|开通|navken|forbidden|permission|access denied", message, re.I)
+            if status == 403 or code in (4003, "4003") or (code in (4002, "4002") and denied):
+                raise AuthError(f"{date_str} 同步权限不足，{detail}，请核对账号授权")
+            if status == 401 or (200 <= status < 300 and code in (4002, 4007, "4002", "4007")):
+                if not self.username or self.renewed:
+                    raise AuthError(f"{date_str} 同步鉴权失败，{detail}，停止本批同步")
+                print(f"[sync] {date_str} 登录失效，重新登录后重试一次")
+                self.renewed = True
+                self.token = self._login()
+                continue
+            print(f"  [ERR] {date_str}  {detail}")
+            return False
+
+
+def post_one(date_str: str, payload: dict) -> bool:
+    """Single-record entry point. The CLI shares one client across all dates."""
+    try:
+        return SyncClient().post_one(date_str, payload)
+    except AuthError as e:
+        print(f"  [ERR] {date_str}  {e}")
         return False
 
+
+def verify_sync(date_str):
+    """Exercise the actual write permission with the existing latest record only."""
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_str):
+        raise AuthError("请填写要验证的线上最新交易日 YYYY-MM-DD")
+    client = SyncClient(require_login=True)
     try:
-        body = resp.json()
-    except ValueError:
-        print(f"  [ERR]  {date_str}  HTTP {resp.status_code}  接口未返回有效 JSON")
-        return False
-    code = body.get("code") if isinstance(body, dict) else None
-    message = str(body.get("msg") or body.get("message") or "") if isinstance(body, dict) else ""
-    # 业务错误同样可能返回 HTTP 200；不能将 token 过期或权限不足计为成功。
-    ok = 200 <= resp.status_code < 300 and code == 200
-    tag = "OK " if ok else "ERR"
-    message = message.replace(SYNC_TOKEN, "[REDACTED]")[:200]
-    print(f"  [{tag}] {date_str}  HTTP {resp.status_code}  code={code}  {message}")
-    return ok
+        response = requests.get(DEFAULT_SYNC_URL.removesuffix("/sync"),
+                                params={"limit": 10}, timeout=30, allow_redirects=False)
+        body = response.json()
+    except (requests.RequestException, ValueError):
+        raise AuthError("无法读取线上最新记录，已停止写入") from None
+    if response.status_code != 200 or not isinstance(body, dict) or body.get("code") != 200:
+        raise AuthError("线上查询失败，已停止写入")
+    rows = body.get("data")
+    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+        raise AuthError("线上记录格式异常，已停止写入")
+    latest = rows[0]
+    if latest.get("date") != date_str or not is_complete(latest):
+        raise AuthError("最新记录日期不匹配或缺少 BDI，已停止写入")
+    if not client.post_one(date_str, latest):
+        raise AuthError("同步权限验证失败")
+    print(f"[sync] 专用账号登录及写入验证成功，原样同步 {date_str} 一条记录")
 
 
 def main():
@@ -104,14 +188,23 @@ def main():
     g.add_argument("--date", type=str, help="只同步指定日期 YYYY-MM-DD")
     g.add_argument("--last", type=int, help="同步最近 N 个 JSON（默认 3）")
     g.add_argument("--all",  action="store_true", help="同步全部 JSON")
+    g.add_argument("--check-login", action="store_true", help="只验证专用账号登录，不同步数据")
+    g.add_argument("--verify-sync", metavar="YYYY-MM-DD", help="仅原样回写指定的线上最新记录验证写权限")
     ap.add_argument("--allow-incomplete", action="store_true",
                     help="连 BDI 为空的未完成记录也推送")
     args = ap.parse_args()
 
-    if not SYNC_TOKEN:
-        print("[sync] 缺少 SYNC_TOKEN，请在环境变量或 GitHub Actions Secrets 中配置有效 token")
-        sys.exit(1)
-    warn_token_expiry()
+    if args.check_login or args.verify_sync is not None:
+        try:
+            if args.check_login:
+                SyncClient(require_login=True)
+                print("[sync] Navgreen 登录成功。未写入数据，未验证同步权限。")
+            else:
+                verify_sync(args.verify_sync)
+        except AuthError as e:
+            print(f"::error::{e}")
+            sys.exit(1)
+        return
 
     files = list_json_files()
     if not files:
@@ -129,10 +222,10 @@ def main():
         n = args.last if args.last else 3
         selected = files[-n:]
 
-    print(f"[sync] 目标接口: {SYNC_URL}")
     print(f"[sync] 候选 {len(selected)} 个日期")
 
     posted, skipped, failed = [], [], []
+    client = None
     for date_str, path in selected:
         with path.open(encoding="utf-8") as source:
             payload = json.load(source)
@@ -140,7 +233,14 @@ def main():
             print(f"  [SKIP] {date_str}  BDI 未到齐（滞后未完成）—— 次日重跑会自动补推")
             skipped.append(date_str)
             continue
-        if post_one(date_str, payload):
+        try:
+            if client is None:
+                client = SyncClient()
+            ok = client.post_one(date_str, payload)
+        except AuthError as e:
+            print(f"::error::{e}")
+            sys.exit(1)
+        if ok:
             posted.append(date_str)
         else:
             failed.append(date_str)
