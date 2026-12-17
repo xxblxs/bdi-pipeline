@@ -25,13 +25,20 @@ import pdfplumber
 from datetime import datetime
 
 PDF_READ_TIMEOUT_SECONDS = int(os.getenv("PDF_READ_TIMEOUT_SECONDS", "90"))
+_BRS_REPORT_GLOB = "BRS DAILY REPORT*.pdf"
 
 
 def _read_pdf_text(path: str) -> str:
     out = []
-    with pdfplumber.open(path) as pdf:
+    # BRS puts the issue date on page 1 and the closing indices on page 2.
+    # Later pages contain charts and fixtures that are costly to extract.
+    pages = [1, 2] if fnmatch.fnmatch(Path(path).name, _BRS_REPORT_GLOB) else None
+    with pdfplumber.open(path, pages=pages) as pdf:
         for page in pdf.pages:
-            out.append(page.extract_text() or "")
+            try:
+                out.append(page.extract_text() or "")
+            finally:
+                page.close()
     return "\n".join(out)
 
 
@@ -194,8 +201,10 @@ def parse_tc(text: str) -> dict:
 #   "BDI 2,677 ⇧ 11 2,417 2,058"         (some issues insert an arrow glyph
 #                                          between SPOT and CHANGE)
 #   "C5TC 36,828 1,087 36,828 25,100"
+_BRS_HEADLINES = ("BDI", "BCI", "BPI", "BSI", "BHSI", "C5TC", "P5TC", "S10TC", "HS7TC")
+_BRS_FIELDS = _BRS_HEADLINES + ("P4TC", "C5TC (182)", "S11TC")
 _BRS_HEADLINE_RE = re.compile(
-    r"^(?P<code>BDI|BCI|BPI|BSI|BHSI|C5TC|P5TC|S10TC|HS7TC)\s+"
+    rf"^(?P<code>{'|'.join(_BRS_HEADLINES)})\s+"
     r"(?P<spot>-?[\d,]+(?:\.\d+)?)"
     r"\s+(?:[↑↓→⇧⇩⇨]\s+)?"
     r"(?P<chg>-?[\d,]+(?:\.\d+)?)\b",
@@ -273,7 +282,7 @@ FILE_MATCHERS = [
     ("Dry TC Averages.pdf",             parse_tc,         None),
     ("Baltic Panamax Index (Asia).pdf", parse_bpi_asia,   "official"),
     ("Baltic Supramax Index (Asia).pdf",parse_bsi_asia,   "official"),
-    ("BRS DAILY REPORT*.pdf",           parse_brs_daily,  "brs"),
+    (_BRS_REPORT_GLOB,                  parse_brs_daily,  "brs"),
 ]
 
 
@@ -301,7 +310,7 @@ def parse_day(folder_or_zip: str, extra_pdfs: list = None,
 
     pdfs = list(path.glob("*.pdf")) + list(path.rglob("*.pdf"))
     if skip_brs_daily_in_folder:
-        pdfs = [p for p in pdfs if not fnmatch.fnmatch(p.name, "BRS DAILY REPORT*.pdf")]
+        pdfs = [p for p in pdfs if not fnmatch.fnmatch(p.name, _BRS_REPORT_GLOB)]
     if extra_pdfs:
         pdfs.extend(Path(p) for p in extra_pdfs)
     seen = set(); pdfs_unique = []
@@ -325,6 +334,8 @@ def parse_day(folder_or_zip: str, extra_pdfs: list = None,
     date_official = None
     date_brs = None
     for pdf, parser, date_src in plan:
+        if date_src == "brs" and all(result.get(k) not in (None, "") for k in _BRS_FIELDS):
+            continue
         try:
             text = _read_pdf_text_isolated(str(pdf))
         except Exception as e:

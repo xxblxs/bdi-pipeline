@@ -1,4 +1,5 @@
 import contextlib
+import csv
 import email
 from email.message import EmailMessage
 import io
@@ -11,6 +12,47 @@ import run_bdi
 
 
 class RecoveryTests(unittest.TestCase):
+    def isolated_reports(self, dates, results, *args):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        for date in dates:
+            day = root / "attachments" / date
+            day.mkdir(parents=True)
+            (day / "Baltic Capesize Index.pdf").touch()
+        stack.enter_context(patch.multiple(run_bdi, ATTACH_DIR=root / "attachments",
+                                           CSV_PATH=root / "history.csv", JSON_DIR=root / "json"))
+        parse = stack.enter_context(patch("parse_bdi.parse_day", side_effect=results))
+        stack.enter_context(patch("sys.argv", ["run_bdi.py", "--parse-only", "--no-fast-indices", *args]))
+        stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        return root, parse
+
+    def test_newest_report_is_saved_first_but_history_stays_sorted(self):
+        dates = ["2026-12-14", "2026-12-15"]
+        root, parse = self.isolated_reports(dates, [{"date": d, "BDI": 3000} for d in reversed(dates)],
+                                            "--start", dates[0], "--end", dates[1])
+        run_bdi.main()
+        self.assertEqual([Path(c.args[0]).name for c in parse.call_args_list], dates[::-1])
+        with (root / "history.csv").open() as f:
+            self.assertEqual([r["date"] for r in csv.DictReader(f)], dates)
+
+    def test_incomplete_single_day_recovery_does_not_write(self):
+        day = "2026-12-15"
+        root, _ = self.isolated_reports([day], [{"date": day, "BDI": 3223}],
+                                        "--date", day, "--require-complete")
+        with self.assertRaisesRegex(SystemExit, "缺少"):
+            run_bdi.main()
+        self.assertFalse((root / "history.csv").exists())
+        self.assertFalse(list((root / "json").glob("*.json")))
+
+    def test_wrong_pdf_date_cannot_be_relabelled_by_strict_recovery(self):
+        day = "2026-12-15"
+        root, _ = self.isolated_reports([day], [{"date": "2026-12-14", "BDI": 3239}],
+                                        "--date", day, "--require-complete")
+        with self.assertRaisesRegex(SystemExit, "日期不匹配"):
+            run_bdi.main()
+        self.assertFalse((root / "history.csv").exists())
+
     def test_repeated_download_reuses_identical_file_but_keeps_changed_report(self):
         def message(payload):
             msg = EmailMessage()

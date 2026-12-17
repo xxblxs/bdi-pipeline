@@ -2,9 +2,13 @@ name: Daily BDI fetch & sync
 
 on:
   schedule:
-    - cron: '0 15 * * *'        # 北京时间每天 23:00 (UTC+8)
+    - cron: '17 15 * * *'       # 北京时间每天 23:17 (UTC+8)，错开整点
   workflow_dispatch:
     inputs:
+      target_date:
+        description: '单日补跑 YYYY-MM-DD，仅采集和同步该日，留空按常规运行'
+        type: string
+        default: ''
       parse_only:
         description: '仅解析 runner 缓存的附件（中断恢复）'
         type: boolean
@@ -132,20 +136,31 @@ jobs:
         env:
           IMAP_PWD: ${{ secrets.IMAP_PWD }}
           PARSE_ONLY: ${{ inputs.parse_only }}
+          TARGET_DATE: ${{ inputs.target_date }}
         run: |
           args=(--days 7)
+          if [ -n "$TARGET_DATE" ]; then
+            [[ "$TARGET_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || exit 2
+            args=(--date "$TARGET_DATE" --require-complete)
+          fi
           if [ "$PARSE_ONLY" = "true" ]; then args+=(--parse-only); fi
           timeout --signal=TERM --kill-after=30s 30m .venv/bin/python run_bdi.py "${args[@]}"
 
       - name: Sync JSON to navgreen API
         # A failed fetch may still have produced data. Sync saved dates in the same batch.
-        if: ${{ !cancelled() && steps.tests.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.tests.outcome == 'success' && (inputs.target_date == '' || steps.fetch.outcome == 'success') }}
         env:
+          TARGET_DATE: ${{ inputs.target_date }}
           SYNC_URL: ${{ secrets.SYNC_URL }}   # 可不设，未设则用代码默认地址
           SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
           NAVGREEN_USERNAME: ${{ secrets.NAVGREEN_USERNAME }}
           NAVGREEN_PASSWORD: ${{ secrets.NAVGREEN_PASSWORD }}
-        run: .venv/bin/python sync_bdi.py --last 30
+        run: |
+          if [ -n "$TARGET_DATE" ]; then
+            .venv/bin/python sync_bdi.py --date "$TARGET_DATE"
+          else
+            .venv/bin/python sync_bdi.py --last 30
+          fi
 
       - name: Commit updated data
         if: ${{ !cancelled() && steps.tests.outcome == 'success' }}

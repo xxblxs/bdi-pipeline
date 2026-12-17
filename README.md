@@ -129,7 +129,7 @@ FAST_BALTIC_INDICES=0 python run_bdi.py --days 7
 
 ## 每日自动化（GitHub Actions）
 
-`.github/workflows/daily-bdi.yml` 每天北京时间 23:00 自动执行：
+`.github/workflows/daily-bdi.yml` 计划每天北京时间 23:17 执行，实际开始时间取决于 GitHub 调度。
 抓取 BRS 邮件 → 解析 → `sync_bdi.py` 推送 → 把更新后的 CSV/JSON 提交回仓库。
 也可在仓库 Actions 页 `Run workflow` 手动触发。
 
@@ -145,7 +145,7 @@ FAST_BALTIC_INDICES=0 python run_bdi.py --days 7
    在该机器上：仓库 Settings → Actions → Runners → New self-hosted runner，
    按页面指引 `./config.sh --url <repo> --token <token>` 后
    `./run.sh`（或 `./svc.sh install && ./svc.sh start` 装成后台服务）。
-   ⚠️ 该机器须在每天 23:00（北京）保持开机在线，否则当天定时任务不执行。
+   该机器应保持在线，以便接收可能延迟的定时任务。
 
 凭据通过环境变量 `IMAP_PWD` / `IMAP_USER` / `IMAP_HOST` / `IMAP_PORT` 注入，
 未设置时回退到 `run_bdi.py` 内的默认值（方便本地直接运行）。
@@ -161,6 +161,8 @@ FAST_BALTIC_INDICES=0 python run_bdi.py --days 7
 
 ## 中断恢复与凭据到期
 
+- 单日补跑可在 Actions 的 `Run workflow` 中填写 `target_date`（如 `2026-12-15`），保持两个验证输入关闭或留空。只采集和同步指定交易日，默认重新查收附件。报告日期不符、五项指数或四项期租均值缺失时停止，不会补推旧 JSON。本地可用 `python run_bdi.py --date 2026-12-15 --require-complete` 校验，再用 `python sync_bdi.py --date 2026-12-15` 单独同步。
+- 常规任务优先解析最新交易日，历史表仍按日期升序保存。专用报告已提供全部汇总字段时，跳过 BRS 综合日报。需要补缺时，只提取其前两页的日期和收盘表。
 - Actions 会保留 runner 的 `output/attachments/`，相同附件内容不会重复保存。邮箱连接/读取有 60 秒超时，日志实时输出。
 - 每次任务先采集，再统一同步最近 30 个已保存日期。采集步骤失败时仍会尝试同步并提交已生成的数据。同步失败时仍会尝试提交。任务被取消或执行机失联时，后续步骤可能无法执行。
 - 手动运行 workflow 时可勾选 `parse_only`，直接解析缓存报告，跳过邮箱连接。也可本地执行 `python run_bdi.py --date 2026-12-07 --parse-only`。

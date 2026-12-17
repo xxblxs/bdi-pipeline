@@ -192,7 +192,7 @@ def _build_row(parsed: dict, existing_id: str = "") -> list:
 
 
 def upsert_row(parsed: dict) -> bool:
-    """按 `date` upsert 一行：该日期已存在则就地替换整行，否则追加。
+    """按 `date` upsert 一行：该日期已存在则就地替换整行，否则按日期插入。
 
     返回 True 表示替换了已有行，False 表示新增。这样重跑（含 BRS Daily
     滞后字段补全）会更新原行，不再产生重复行。
@@ -213,7 +213,9 @@ def upsert_row(parsed: dict) -> bool:
             replaced = True
             break
     if not replaced:
-        rows.append(_build_row(parsed))
+        index = next((i for i, row in enumerate(rows[1:], 1)
+                      if len(row) > date_idx and row[date_idx] > target_date), len(rows))
+        rows.insert(index, _build_row(parsed))
     with open(CSV_PATH, "w", newline="", encoding="utf-8") as f:
         csv.writer(f).writerows(rows)
     return replaced
@@ -245,9 +247,13 @@ def main():
     ap.add_argument("--force", action="store_true",   help="（已废弃：现在总是按 date upsert）")
     ap.add_argument("--parse-only", action="store_true",
                     help="只解析已下载的附件，不连接邮箱（用于中断后恢复）")
+    ap.add_argument("--require-complete", action="store_true",
+                    help="单日补跑时核验报告日期、五项指数和四项期租均值")
     ap.add_argument("--no-fast-indices", action="store_true",
                     help="不使用东方财富/StockQ 快源覆盖 BDI/BCI/BPI/BSI/BHSI")
     args = ap.parse_args()
+    if args.require_complete and not args.date:
+        ap.error("--require-complete 仅用于 --date 单日补跑")
 
     # 计算时间区间
     if args.date:
@@ -331,13 +337,12 @@ def main():
     added_dates = []
     replaced_dates = []
     failed_dates = []
-    for date_str in target_dates:
+    # 先保存最新交易日，避免旧报告超时导致当日完全没有产出。
+    for date_str in reversed(target_dates):
         day_folder = ATTACH_DIR / date_str
         # 找下一个 BRS Daily（一般来说次个交易日的 Issue 才包含本日 close）
         next_brs_day = next((d for d in sorted_brs_days if d > date_str), None)
         next_brs = brs_daily_by_day[next_brs_day] if next_brs_day else None
-        if next_brs is None:
-            print(f"  [WARN] {date_str} 下一日 BRS Daily 暂未到达 —— BDI/BPI/BSI/BHSI 将留空")
 
         # 如果 date_str 与 next_brs_day 之间夹了一个交易日，
         # 则 BRS Daily 报告的是「夹在中间那个交易日」的收盘，需用 SPOT-CHANGE 回算
@@ -363,7 +368,8 @@ def main():
             failed_dates.append(date_str)
             continue
 
-        # parsed["date"] 来自 Capesize Index PDF，应等于 date_str
+        if args.require_complete and parsed.get("date") != date_str:
+            raise SystemExit(f"{date_str} 单日补跑报告日期不匹配，停止写入")
         if parsed.get("date") and parsed["date"] != date_str:
             print(f"  [WARN] {date_str} 文件夹内 Capesize PDF 日期为 {parsed['date']}，按文件夹名修正")
         parsed["date"] = date_str
@@ -383,6 +389,12 @@ def main():
                         print(f"  [FAST] {date_str} 快源未返回: {', '.join(missing)}")
                 else:
                     print(f"  [FAST] {date_str} 快源没有精确匹配日期，保留邮箱/PDF值")
+
+        if args.require_complete:
+            required = (*FAST_CODES, "C5TC", "P5TC", "S11TC", "HS7TC")
+            missing = [key for key in required if parsed.get(key) in (None, "")]
+            if missing:
+                raise SystemExit(f"{date_str} 单日补跑缺少 {', '.join(missing)}，停止写入")
 
         # 按 date upsert：重跑时更新原行（含 BRS Daily 滞后字段补全），不产生重复行
         if upsert_row(parsed):
